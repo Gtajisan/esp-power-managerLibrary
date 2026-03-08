@@ -1,0 +1,502 @@
+name: 🔧 ESP Firmware Build
+
+on:
+  push:
+    branches: [ main, master, develop ]
+    paths:
+      - 'firmware/**'
+      - '.github/workflows/build-firmware.yml'
+  pull_request:
+    branches: [ main, master ]
+    paths:
+      - 'firmware/**'
+  workflow_dispatch:
+    inputs:
+      target_board:
+        description: 'Target board to compile for'
+        required: false
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - esp32
+          - esp8266
+
+# ── Permissions ────────────────────────────────────────────────
+permissions:
+  contents: write
+  actions: read
+
+# ── Prevent duplicate runs ─────────────────────────────────────
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PROJECT_NAME:   ESP-PowerManager-Pro
+  FIRMWARE_DIR:   firmware
+  SKETCH_NAME:    ESP_PowerManager_Pro.ino
+  ARTIFACTS_DIR:  build-artifacts
+
+jobs:
+
+  # ════════════════════════════════════════════════════════════
+  # JOB 1 — Lint & validate source files
+  # ════════════════════════════════════════════════════════════
+  lint:
+    name: 🔍 Lint & Validate Sources
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check required files exist
+        run: |
+          echo "── Checking required firmware files ──"
+          REQUIRED=(
+            "firmware/ESP_PowerManager_Pro.ino"
+            "firmware/config.h"
+            "firmware/core/power_manager.h"
+            "firmware/core/hardware_info.h"
+            "firmware/wifi_tools/wifi_scanner.h"
+            "firmware/wifi_tools/packet_tools.h"
+            "firmware/web/dashboard_ui.h"
+            "firmware/web/api_routes.h"
+            "firmware/utils/logger.h"
+          )
+          MISSING=0
+          for f in "${REQUIRED[@]}"; do
+            if [ -f "$f" ]; then
+              echo "  ✓ $f"
+            else
+              echo "  ✗ MISSING: $f"
+              MISSING=$((MISSING+1))
+            fi
+          done
+          if [ $MISSING -gt 0 ]; then
+            echo "::error::$MISSING required file(s) missing!"
+            exit 1
+          fi
+          echo "All required files present ✓"
+
+      - name: Check for dangerous patterns (basic security scan)
+        run: |
+          echo "── Security scan ──"
+          # Warn if real private keys or tokens are hardcoded
+          if grep -rn "PRIVATE KEY\|-----BEGIN RSA" firmware/ 2>/dev/null; then
+            echo "::warning::Possible private key found in firmware source!"
+          fi
+          echo "Security scan passed ✓"
+
+      - name: Validate config.h values
+        run: |
+          echo "── Validating config.h ──"
+          python3 - << 'EOF'
+          import re
+
+          with open("firmware/config.h") as f:
+              content = f.read()
+
+          checks = {
+              "FIRMWARE_VERSION": r'#define FIRMWARE_VERSION\s+"[\d.]+"',
+              "AP_SSID":          r'#define AP_SSID\s+".+"',
+              "AP_PASSWORD":      r'#define AP_PASSWORD\s+".+"',
+              "API_TOKEN":        r'#define API_TOKEN\s+".+"',
+          }
+
+          all_ok = True
+          for key, pattern in checks.items():
+              if re.search(pattern, content):
+                  print(f"  ✓ {key}")
+              else:
+                  print(f"  ✗ {key} — missing or malformed")
+                  all_ok = False
+
+          if not all_ok:
+              raise SystemExit("config.h validation failed")
+          print("config.h validation passed ✓")
+          EOF
+
+  # ════════════════════════════════════════════════════════════
+  # JOB 2 — Compile for ESP32
+  # ════════════════════════════════════════════════════════════
+  build-esp32:
+    name: 🔵 Compile — ESP32
+    runs-on: ubuntu-latest
+    needs: lint
+    if: >
+      github.event.inputs.target_board == 'all' ||
+      github.event.inputs.target_board == 'esp32' ||
+      github.event.inputs.target_board == ''
+
+    strategy:
+      fail-fast: false
+      matrix:
+        board:
+          - name: ESP32 Dev Module
+            fqbn: esp32:esp32:esp32
+            artifact_suffix: esp32-devkit
+
+          - name: ESP32-S2
+            fqbn: esp32:esp32:esp32s2
+            artifact_suffix: esp32-s2
+
+          - name: ESP32-C3
+            fqbn: esp32:esp32:esp32c3
+            artifact_suffix: esp32-c3
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache Arduino data
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.arduino15
+            ~/Arduino/libraries
+          key: arduino-esp32-${{ matrix.board.artifact_suffix }}-${{ hashFiles('firmware/**') }}
+          restore-keys: |
+            arduino-esp32-${{ matrix.board.artifact_suffix }}-
+            arduino-esp32-
+
+      - name: Setup Arduino CLI
+        uses: arduino/setup-arduino-cli@v1
+        with:
+          version: "1.0.4"
+
+      - name: Install ESP32 board platform
+        run: |
+          echo "── Installing ESP32 platform ──"
+          arduino-cli config init
+          arduino-cli config add board_manager.additional_urls \
+            https://raw.githubusercontent.com/espressif/arduino-esp32/gh-pages/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32
+          echo "ESP32 platform installed ✓"
+
+      - name: Install required libraries
+        run: |
+          echo "── Installing libraries ──"
+          arduino-cli lib install "ArduinoJson@6.21.5"
+          echo "Libraries installed ✓"
+
+      - name: Compile firmware — ${{ matrix.board.name }}
+        run: |
+          echo "── Compiling for ${{ matrix.board.name }} ──"
+          echo "FQBN: ${{ matrix.board.fqbn }}"
+          mkdir -p ${{ env.ARTIFACTS_DIR }}
+
+          arduino-cli compile \
+            --fqbn "${{ matrix.board.fqbn }}" \
+            --output-dir "${{ env.ARTIFACTS_DIR }}/${{ matrix.board.artifact_suffix }}" \
+            --export-binaries \
+            --warnings more \
+            --log-level warn \
+            "${{ env.FIRMWARE_DIR }}/${{ env.SKETCH_NAME }}"
+
+          echo "✓ Compilation successful for ${{ matrix.board.name }}"
+
+      - name: List compiled artifacts
+        run: |
+          echo "── Build artifacts ──"
+          find ${{ env.ARTIFACTS_DIR }} -type f | sort
+          du -sh ${{ env.ARTIFACTS_DIR }}
+
+      - name: Rename artifacts with version info
+        run: |
+          VERSION=$(grep -o '"[0-9.]*"' firmware/config.h | head -1 | tr -d '"')
+          SHORT_SHA="${{ github.sha }}"
+          SHORT_SHA="${SHORT_SHA:0:7}"
+          SUFFIX="${{ matrix.board.artifact_suffix }}"
+          DIR="${{ env.ARTIFACTS_DIR }}/$SUFFIX"
+
+          for f in "$DIR"/*.bin; do
+            [ -f "$f" ] || continue
+            BASENAME=$(basename "$f" .bin)
+            mv "$f" "$DIR/${BASENAME}_v${VERSION}_${SHORT_SHA}.bin"
+          done
+          echo "Artifacts renamed ✓"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-${{ matrix.board.artifact_suffix }}-${{ github.sha }}
+          path: ${{ env.ARTIFACTS_DIR }}/${{ matrix.board.artifact_suffix }}/
+          retention-days: 30
+          if-no-files-found: error
+
+  # ════════════════════════════════════════════════════════════
+  # JOB 3 — Compile for ESP8266
+  # ════════════════════════════════════════════════════════════
+  build-esp8266:
+    name: 🟡 Compile — ESP8266
+    runs-on: ubuntu-latest
+    needs: lint
+    if: >
+      github.event.inputs.target_board == 'all' ||
+      github.event.inputs.target_board == 'esp8266' ||
+      github.event.inputs.target_board == ''
+
+    strategy:
+      fail-fast: false
+      matrix:
+        board:
+          - name: NodeMCU 1.0 (ESP-12E)
+            fqbn: esp8266:esp8266:nodemcuv2
+            artifact_suffix: esp8266-nodemcu
+
+          - name: Generic ESP8266
+            fqbn: esp8266:esp8266:generic
+            artifact_suffix: esp8266-generic
+
+          - name: Wemos D1 Mini
+            fqbn: esp8266:esp8266:d1_mini
+            artifact_suffix: esp8266-d1mini
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache Arduino data
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.arduino15
+            ~/Arduino/libraries
+          key: arduino-esp8266-${{ matrix.board.artifact_suffix }}-${{ hashFiles('firmware/**') }}
+          restore-keys: |
+            arduino-esp8266-${{ matrix.board.artifact_suffix }}-
+            arduino-esp8266-
+
+      - name: Setup Arduino CLI
+        uses: arduino/setup-arduino-cli@v1
+        with:
+          version: "1.0.4"
+
+      - name: Install ESP8266 board platform
+        run: |
+          echo "── Installing ESP8266 platform ──"
+          arduino-cli config init
+          arduino-cli config add board_manager.additional_urls \
+            https://arduino.esp8266.com/stable/package_esp8266com_index.json
+          arduino-cli core update-index
+          arduino-cli core install esp8266:esp8266
+          echo "ESP8266 platform installed ✓"
+
+      - name: Install required libraries
+        run: |
+          echo "── Installing libraries ──"
+          arduino-cli lib install "ArduinoJson@6.21.5"
+          echo "Libraries installed ✓"
+
+      - name: Compile firmware — ${{ matrix.board.name }}
+        run: |
+          echo "── Compiling for ${{ matrix.board.name }} ──"
+          echo "FQBN: ${{ matrix.board.fqbn }}"
+          mkdir -p ${{ env.ARTIFACTS_DIR }}
+
+          arduino-cli compile \
+            --fqbn "${{ matrix.board.fqbn }}" \
+            --output-dir "${{ env.ARTIFACTS_DIR }}/${{ matrix.board.artifact_suffix }}" \
+            --export-binaries \
+            --warnings more \
+            --log-level warn \
+            "${{ env.FIRMWARE_DIR }}/${{ env.SKETCH_NAME }}"
+
+          echo "✓ Compilation successful for ${{ matrix.board.name }}"
+
+      - name: List compiled artifacts
+        run: |
+          echo "── Build artifacts ──"
+          find ${{ env.ARTIFACTS_DIR }} -type f | sort
+
+      - name: Rename artifacts with version info
+        run: |
+          VERSION=$(grep -o '"[0-9.]*"' firmware/config.h | head -1 | tr -d '"')
+          SHORT_SHA="${{ github.sha }}"
+          SHORT_SHA="${SHORT_SHA:0:7}"
+          SUFFIX="${{ matrix.board.artifact_suffix }}"
+          DIR="${{ env.ARTIFACTS_DIR }}/$SUFFIX"
+
+          for f in "$DIR"/*.bin; do
+            [ -f "$f" ] || continue
+            BASENAME=$(basename "$f" .bin)
+            mv "$f" "$DIR/${BASENAME}_v${VERSION}_${SHORT_SHA}.bin"
+          done
+          echo "Artifacts renamed ✓"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-${{ matrix.board.artifact_suffix }}-${{ github.sha }}
+          path: ${{ env.ARTIFACTS_DIR }}/${{ matrix.board.artifact_suffix }}/
+          retention-days: 30
+          if-no-files-found: error
+
+  # ════════════════════════════════════════════════════════════
+  # JOB 4 — Build summary & release (on tag push)
+  # ════════════════════════════════════════════════════════════
+  build-summary:
+    name: 📋 Build Summary
+    runs-on: ubuntu-latest
+    needs: [ build-esp32, build-esp8266 ]
+    if: always()
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: all-artifacts/
+          pattern: firmware-*
+
+      - name: Generate build summary
+        run: |
+          VERSION=$(grep -o '"[0-9.]*"' firmware/config.h | head -1 | tr -d '"')
+          SHORT_SHA="${{ github.sha }}"
+          SHORT_SHA="${SHORT_SHA:0:7}"
+
+          echo "## 🔧 ESP-PowerManager-Pro Build Summary" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "| Property | Value |" >> $GITHUB_STEP_SUMMARY
+          echo "|----------|-------|" >> $GITHUB_STEP_SUMMARY
+          echo "| **Version** | \`v${VERSION}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| **Commit** | \`${SHORT_SHA}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| **Branch** | \`${{ github.ref_name }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| **Triggered by** | ${{ github.actor }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| **Timestamp** | $(date -u '+%Y-%m-%d %H:%M UTC') |" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+
+          echo "### 📦 Build Results" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "| Board | Status |" >> $GITHUB_STEP_SUMMARY
+          echo "|-------|--------|" >> $GITHUB_STEP_SUMMARY
+
+          ESP32_STATUS="${{ needs.build-esp32.result }}"
+          ESP8266_STATUS="${{ needs.build-esp8266.result }}"
+
+          [ "$ESP32_STATUS"   = "success" ] && ESP32_ICON="✅" || ESP32_ICON="❌"
+          [ "$ESP8266_STATUS" = "success" ] && ESP8266_ICON="✅" || ESP8266_ICON="❌"
+
+          echo "| ESP32 (DevKit / S2 / C3) | ${ESP32_ICON} ${ESP32_STATUS} |" >> $GITHUB_STEP_SUMMARY
+          echo "| ESP8266 (NodeMCU / Generic / D1 Mini) | ${ESP8266_ICON} ${ESP8266_STATUS} |" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+
+          echo "### 📁 Compiled Binaries" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
+          find all-artifacts/ -name "*.bin" -exec ls -lh {} \; 2>/dev/null | \
+            awk '{print $5, $9}' | sed 's|all-artifacts/||' >> $GITHUB_STEP_SUMMARY || \
+            echo "No .bin files found" >> $GITHUB_STEP_SUMMARY
+          echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
+
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "---" >> $GITHUB_STEP_SUMMARY
+          echo "**Developer:** Farhan | ffjisan804@gmail.com | [github.com/Gtajisan](https://github.com/Gtajisan)" >> $GITHUB_STEP_SUMMARY
+
+      - name: List all built binaries
+        run: |
+          echo "── All compiled binaries ──"
+          find all-artifacts/ -name "*.bin" | sort
+          echo ""
+          echo "── Total artifact size ──"
+          du -sh all-artifacts/ 2>/dev/null || echo "0"
+
+  # ════════════════════════════════════════════════════════════
+  # JOB 5 — Auto Release on version tag (v*.*.*)
+  # ════════════════════════════════════════════════════════════
+  release:
+    name: 🚀 Create GitHub Release
+    runs-on: ubuntu-latest
+    needs: [ build-esp32, build-esp8266 ]
+    if: startsWith(github.ref, 'refs/tags/v') && needs.build-esp32.result == 'success' && needs.build-esp8266.result == 'success'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-files/
+          pattern: firmware-*
+
+      - name: Package release binaries
+        run: |
+          TAG="${{ github.ref_name }}"
+          mkdir -p release-zips
+
+          # Zip each board's binaries separately
+          for board_dir in release-files/*/; do
+            board_name=$(basename "$board_dir")
+            zip -j "release-zips/${board_name}_${TAG}.zip" "$board_dir"*.bin 2>/dev/null || true
+          done
+
+          # Create combined zip with all boards
+          zip -r "release-zips/ESP-PowerManager-Pro_${TAG}_all-boards.zip" release-files/ \
+            --include "*.bin"
+
+          echo "── Release packages ──"
+          ls -lh release-zips/
+
+      - name: Generate release notes
+        id: release_notes
+        run: |
+          VERSION=$(grep -o '"[0-9.]*"' firmware/config.h | head -1 | tr -d '"')
+          cat << EOF > release_notes.md
+          # ESP-PowerManager-Pro ${GITHUB_REF_NAME}
+
+          **Developer:** Farhan | ffjisan804@gmail.com
+
+          ## 📦 Firmware Downloads
+
+          Flash the correct \`.bin\` for your board using esptool.py or Arduino IDE.
+
+          | Board | File |
+          |-------|------|
+          | ESP32 DevKit | \`firmware-esp32-devkit_*.zip\` |
+          | ESP32-S2 | \`firmware-esp32-s2_*.zip\` |
+          | ESP32-C3 | \`firmware-esp32-c3_*.zip\` |
+          | ESP8266 NodeMCU | \`firmware-esp8266-nodemcu_*.zip\` |
+          | ESP8266 Generic | \`firmware-esp8266-generic_*.zip\` |
+          | ESP8266 D1 Mini | \`firmware-esp8266-d1mini_*.zip\` |
+          | All boards | \`ESP-PowerManager-Pro_${GITHUB_REF_NAME}_all-boards.zip\` |
+
+          ## ⚡ Quick Flash (esptool.py)
+
+          \`\`\`bash
+          # ESP32
+          esptool.py --chip esp32 --port /dev/ttyUSB0 --baud 921600 \
+            write_flash -z 0x1000 firmware.bin
+
+          # ESP8266
+          esptool.py --chip esp8266 --port /dev/ttyUSB0 --baud 921600 \
+            write_flash -z 0x0 firmware.bin
+          \`\`\`
+
+          ## 🌐 After Flashing
+          1. Connect to WiFi: \`ESP-PwrMgr-Pro\` / Password: \`esp32pro\`
+          2. Open browser: \`http://192.168.4.1\`
+
+          ## ⚠️ Ethical Use Only
+          For authorized security testing on networks you own or have permission to test.
+
+          ---
+          Built with GitHub Actions | [Repository](https://github.com/${{ github.repository }})
+          EOF
+          echo "notes_file=release_notes.md" >> $GITHUB_OUTPUT
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "ESP-PowerManager-Pro ${{ github.ref_name }}"
+          body_path: release_notes.md
+          draft: false
+          prerelease: ${{ contains(github.ref_name, 'beta') || contains(github.ref_name, 'rc') }}
+          files: |
+            release-zips/*.zip
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
